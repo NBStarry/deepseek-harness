@@ -14,6 +14,10 @@ import type { DesktopBrowserLeaseId, DesktopBrowserReservation } from '@deepseek
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const ipc = vi.hoisted(() => ({ handle: vi.fn(), removeHandler: vi.fn() }))
+const browserSessions = vi.hoisted(() => ({ fromPartition: vi.fn((_partition: string) => ({
+  setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(),
+  setDisplayMediaRequestHandler: vi.fn(), on: vi.fn(), webRequest: { onBeforeRequest: vi.fn() },
+})) }))
 const overlays = await vi.hoisted(async () => {
   const { EventEmitter } = await import('node:events')
   class Window extends EventEmitter {
@@ -32,10 +36,8 @@ const overlays = await vi.hoisted(async () => {
   }
   return { Window }
 })
-vi.mock('electron', () => ({ ipcMain: ipc, BrowserWindow: overlays.Window, WebContentsView: overlays.Window, app: { isPackaged: true }, session: { fromPartition: () => ({
-  setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(),
-  setDisplayMediaRequestHandler: vi.fn(), on: vi.fn(), webRequest: { onBeforeRequest: vi.fn() },
-}) } }))
+vi.mock('electron', () => ({ ipcMain: ipc, BrowserWindow: overlays.Window, WebContentsView: overlays.Window,
+  app: { isPackaged: true }, session: browserSessions }))
 const { installDesktopShortcuts } = await import('../src/keyboard.ts')
 const { DesktopBrowserGuests } = await import('../src/browser-guests.ts')
 const { DesktopUpdateOverlays } = await import('../src/update-overlay.ts')
@@ -86,7 +88,7 @@ async function fixture(platform: 'macos' | 'windows' | 'linux' = 'macos') {
   onTestFinished(async () => { await rm(root, { recursive: true, force: true }) })
   const frame: FrameFixture = { url: 'dsh-app://app/', name: '', parent: null }
   const contents = Object.assign(new EventEmitter(), { mainFrame: frame, focusedFrame: frame,
-    isDestroyed: () => false, isFocused: () => true, send: vi.fn(),
+    isDestroyed: (): boolean => false, isFocused: () => true, send: vi.fn(),
     setIgnoreMenuShortcuts: vi.fn(), focus: vi.fn(), sendInputEvent: vi.fn() })
   const window = Object.assign(new EventEmitter(), { webContents: contents, isDestroyed: vi.fn(() => false),
     isFocused: vi.fn(() => true), isEnabled: vi.fn(() => true), close: vi.fn() })
@@ -202,7 +204,7 @@ it.each([false, true])('blocks approved browser guest input across update overla
     { id: 'page.close', defaults: { 'desktop:macos': { code: 'KeyA', secondCode: 'KeyB', modifiers: [] } } },
     { id: 'sidebar.left.toggle', defaults: desktopDefaults({ code: 'KeyK', modifiers: ['primary'] }) },
   ])
-  const guests = new DesktopBrowserGuests(() => undefined) as GuestsFixture
+  const guests = new DesktopBrowserGuests(() => undefined, () => '/profile/a') as GuestsFixture
   guests.bind(f.window, (guest, name) => f.keyboard.attachGuest(f.window, guest, name))
   const reservation = guests.acquire(f.contents, 'session:test')
   const { frame, guest } = browserGuest(reservation)
@@ -711,11 +713,88 @@ it.each(['macos', 'windows'] as const)('requires fresh %s chord presses when Ele
   }
 })
 
+it('shares a stable persistent partition across workspaces in one profile', async () => {
+  const f = await fixture()
+  const first = new DesktopBrowserGuests(() => undefined, () => '/profile/a') as GuestsFixture
+  const restarted = new DesktopBrowserGuests(() => undefined, () => '/profile/a') as GuestsFixture
+  const otherProfile = new DesktopBrowserGuests(() => undefined, () => '/profile/b') as GuestsFixture
+  const workspace = first.acquire(f.contents, 'cwd:/workspace/a')
+  const otherWorkspace = first.acquire(f.contents, 'cwd:/workspace/b')
+  const afterRestart = restarted.acquire(f.contents, 'session:ungrouped')
+  const separate = otherProfile.acquire(f.contents, 'cwd:/workspace/a')
+  expect(workspace.partition).toMatch(/^persist:dsh-sidebar-browser-profile-v1-[0-9a-f]{64}$/)
+  expect(otherWorkspace.partition).toBe(workspace.partition)
+  expect(afterRestart.partition).toBe(workspace.partition)
+  expect(separate.partition).not.toBe(workspace.partition)
+  expect(new Set([workspace.lease, otherWorkspace.lease, afterRestart.lease]).size).toBe(3)
+  expect(() => first.acquire(f.contents, null)).toThrow('workspace storage identity is required')
+  expect(() => first.acquire(f.contents, '')).toThrow('workspace storage identity is required')
+  expect(() => first.acquire(f.contents, 'a'.repeat(4097))).toThrow('workspace storage identity is required')
+})
+
+it('reuses profile storage after guest release and rejects a different partition at attachment', async () => {
+  const f = await fixture()
+  const guests = new DesktopBrowserGuests(() => undefined, () => '/profile/a') as GuestsFixture
+  const otherProfile = new DesktopBrowserGuests(() => undefined, () => '/profile/b') as GuestsFixture
+  guests.bind(f.window, vi.fn(() => vi.fn()))
+  const first = guests.acquire(f.contents, 'cwd:/workspace/a')
+  const separate = otherProfile.acquire(f.contents, 'cwd:/workspace/a')
+  const { frame, guest } = browserGuest(first)
+  const mismatched = { preventDefault: vi.fn() }
+  f.contents.emit('will-attach-webview', mismatched, {}, { src: frame.url, partition: separate.partition })
+  expect(mismatched.preventDefault).toHaveBeenCalledOnce()
+  const approved = { preventDefault: vi.fn() }
+  const preferences = { nodeIntegration: true }
+  f.contents.emit('will-attach-webview', approved, preferences, { src: frame.url, partition: first.partition })
+  expect(approved.preventDefault).not.toHaveBeenCalled()
+  expect(preferences).toMatchObject({ partition: first.partition, nodeIntegration: false, sandbox: true })
+  f.contents.emit('did-attach-webview', {}, guest)
+  guest.emit('dom-ready')
+  const released = guests.release(f.contents, first.lease)
+  expect(guest.close).toHaveBeenCalledExactlyOnceWith({ waitForBeforeUnload: false })
+  guest.emit('destroyed')
+  await released
+  const second = guests.acquire(f.contents, 'cwd:/workspace/b')
+  expect(second.partition).toBe(first.partition)
+  expect(second.lease).not.toBe(first.lease)
+  expect(browserSessions.fromPartition.mock.calls.map(([partition]) => partition)).toEqual([first.partition, separate.partition])
+  const stale = { preventDefault: vi.fn() }
+  f.contents.emit('will-attach-webview', stale, {}, { src: frame.url, partition: first.partition })
+  expect(stale.preventDefault).toHaveBeenCalledOnce()
+  const next = { preventDefault: vi.fn() }
+  f.contents.emit('will-attach-webview', next, {}, { src: `about:blank#${second.lease}`, partition: second.partition })
+  expect(next.preventDefault).not.toHaveBeenCalled()
+  await guests.release(f.contents, second.lease)
+  await otherProfile.release(f.contents, separate.lease)
+})
+
+it('retries session configuration after an initial failure without publishing a partition', async () => {
+  const f = await fixture()
+  const guests = new DesktopBrowserGuests(() => undefined, () => '/profile/a') as GuestsFixture
+  const failure = new Error('session unavailable')
+  browserSessions.fromPartition.mockImplementationOnce(() => { throw failure })
+  expect(() => guests.acquire(f.contents, 'cwd:/workspace/a')).toThrow(failure)
+  const retry = guests.acquire(f.contents, 'cwd:/workspace/b')
+  expect(browserSessions.fromPartition).toHaveBeenCalledTimes(2)
+  expect(browserSessions.fromPartition.mock.calls.map(([partition]) => partition)).toEqual([retry.partition, retry.partition])
+  await guests.release(f.contents, retry.lease)
+})
+
+it('fails closed before profile preparation and for a destroyed owner', async () => {
+  const f = await fixture()
+  const guests = new DesktopBrowserGuests(() => undefined, () => '/profile/a') as GuestsFixture
+  vi.spyOn(f.contents, 'isDestroyed').mockReturnValueOnce(true)
+  expect(() => guests.acquire(f.contents, 'profile')).toThrow('owner is destroyed')
+  const unavailable = new DesktopBrowserGuests(() => undefined, () => { throw new Error('profile not ready') }) as GuestsFixture
+  expect(() => unavailable.acquire(f.contents, 'profile')).toThrow('profile not ready')
+  expect(browserSessions.fromPartition).not.toHaveBeenCalled()
+})
+
 it.each(['macos', 'windows', 'linux'] as const)('routes approved %s browser guest input to its owner and stops delivery before guest destruction', async (platform) => {
   const f = await fixture(platform)
   const snapshot = await f.call<ShortcutConfigSnapshot>(DESKTOP_IPC.shortcutsGet,
     [{ id: 'browser.new', defaults: desktopDefaults({ code: 'KeyT', modifiers: ['primary'] }) }])
-  const guests = new DesktopBrowserGuests(() => undefined) as GuestsFixture
+  const guests = new DesktopBrowserGuests(() => undefined, () => '/profile/a') as GuestsFixture
   const attach = vi.fn((guest: ContentsFixture, name: DesktopBrowserLeaseId) => f.keyboard.attachGuest(f.window, guest, name))
   guests.bind(f.window, attach)
   const reservation = guests.acquire(f.contents, 'session:test')

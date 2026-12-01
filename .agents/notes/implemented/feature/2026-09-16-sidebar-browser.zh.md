@@ -45,7 +45,7 @@ Browser 状态只属于呈现层，不进入 Session log、模型请求、resour
 
 ## Electron carrier
 
-[Desktop webview 决策](2026-09-20-desktop-browser-webview.zh.md)负责原生页面生命周期、Workspace 存储共享、guest 策略与运行时验证缺口。本文的 iframe 行为仍具有独立价值；其跨域限制不描述 Desktop 载体。
+[Desktop webview 决策](2026-09-20-desktop-browser-webview.zh.md)负责原生页面生命周期、guest 策略与运行时验证缺口。[持久存储决策](2026-11-02-sidebar-browser-persistent-storage.zh.md)说明同一桌面 profile 中的工作区如何共享站点数据。本文的 iframe 行为仍具有独立价值；其跨域限制不描述 Desktop 载体。
 
 ## Alternatives considered
 

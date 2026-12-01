@@ -45,7 +45,7 @@ Address editing is available in every state. An invalid draft reports an address
 
 ## Electron carrier
 
-The [Desktop webview decision](2026-09-20-desktop-browser-webview.md) owns native page lifetime, Workspace storage sharing, guest policy, and runtime verification gaps. The iframe behavior in this note remains independently useful; its cross-origin limitations do not describe the Desktop carrier.
+The [Desktop webview decision](2026-09-20-desktop-browser-webview.md) owns native page lifetime, guest policy, and runtime verification gaps. The [persistent storage decision](2026-11-02-sidebar-browser-persistent-storage.md) defines how workspaces in the same Desktop profile share site data. The iframe behavior in this note remains independently useful; its cross-origin limitations do not describe the Desktop carrier.
 
 ## Alternatives considered
 
