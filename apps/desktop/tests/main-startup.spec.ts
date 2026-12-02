@@ -4,8 +4,9 @@ import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
 import { WINDOWS_TITLEBAR_HEIGHT } from '../src/windows-layout.ts'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { IpcMainInvokeEvent } from 'electron'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
 import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
@@ -234,6 +235,12 @@ const harness = await vi.hoisted(async () => {
     failWindow(error: Error) { windowFailure = error },
     windows, views, hosts, handlers, app, FakeWindow, FakeView, FakeHost, powerMonitor, nativeTheme, analytics,
     trays, FakeTray, backgroundNotice, shellDialog,
+    profilePath: 'desktop-test-profile',
+    resolveProfile: vi.fn(async (_path: string) => '/canonical-desktop-profile'),
+    browserFromPartition: vi.fn((_partition: string) => ({
+      setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(),
+      setDisplayMediaRequestHandler: vi.fn(), on: vi.fn(), webRequest: { onBeforeRequest: vi.fn() },
+    })),
     menu, popup, socketHeaders: vi.fn(), connectWelcome: vi.fn(), removeLegacyHostCookies: vi.fn(async () => {}), hostCookies: {},
     loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
     platformDispose,
@@ -344,7 +351,7 @@ vi.mock('electron', () => ({
     removeHandler: (channel: string) => { harness.handlers.delete(channel) },
   },
   Menu: { setApplicationMenu: harness.menu.setApplicationMenu, buildFromTemplate: harness.menu },
-  session: { defaultSession: {
+  session: { fromPartition: harness.browserFromPartition, defaultSession: {
     on: vi.fn(), cookies: harness.hostCookies,
     setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: harness.socketHeaders },
   } },
@@ -360,7 +367,7 @@ vi.mock('../src/background-notice.ts', () => ({ DesktopBackgroundNotice: class {
 } }))
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>()
-  return { ...original, readFile: vi.fn((path: Parameters<typeof original.readFile>[0], encoding?: 'utf8') => {
+  return { ...original, realpath: harness.resolveProfile, readFile: vi.fn((path: Parameters<typeof original.readFile>[0], encoding?: 'utf8') => {
     if (path === join('desktop-test-app', 'package.json')) {
       return Promise.resolve(JSON.stringify({ dshDesktopAppId: 'com.deepseek.dsh', dshMandatoryUpdatePolicy: harness.embeddedPolicy }))
     }
@@ -372,7 +379,7 @@ vi.mock('../src/login-shell-environment.ts', async importOriginal => ({
   readDesktopLoginShellEnvironment: harness.loginShell,
 }))
 vi.mock('../src/runtime-tree.ts', () => ({ readDesktopRuntime: () => ({ release: { version: '1.0.0' } }) }))
-vi.mock('../src/paths.ts', () => ({ resolveDesktopPaths: () => ({ profile: 'desktop-test-profile' }) }))
+vi.mock('../src/paths.ts', () => ({ resolveDesktopPaths: () => ({ profile: harness.profilePath }) }))
 vi.mock('../src/project-manager.ts', () => ({
   DesktopProjectManager: class {
     readonly applyRelease = harness.applyRelease
@@ -494,6 +501,8 @@ beforeEach(() => {
   testAuth.login.mockResolvedValue('cancelled')
   vi.useFakeTimers()
   harness.reset()
+  harness.profilePath = 'desktop-test-profile'
+  harness.resolveProfile.mockReset().mockResolvedValue('/canonical-desktop-profile')
   const userData = mkdtempSync(join(tmpdir(), 'dsh-main-user-data-'))
   onTestFinished(() => { rmSync(userData, { recursive: true, force: true }) })
   harness.app.getPath.mockImplementation(name => name === 'userData' ? userData : join(userData, `desktop-test-${name}`))
@@ -534,6 +543,48 @@ afterEach(async () => {
 })
 
 describe('desktop main startup', () => {
+  it('reserves sidebar guests for the canonical profile only after preparation and only from the primary frame', async () => {
+    const userData = harness.app.getPath('userData')
+    const profile = join(userData, 'profile')
+    const alias = join(userData, 'profile-alias')
+    mkdirSync(profile)
+    symlinkSync(profile, alias, 'junction')
+    harness.profilePath = alias
+    harness.resolveProfile.mockImplementation(path => Promise.resolve(realpathSync(path)))
+
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    const acquire = harness.handlers.get(DESKTOP_IPC.browserAcquire)!
+    const sender = harness.windows[0]!.webContents
+    const event = { sender, senderFrame: sender.mainFrame }
+    expect(() => acquire(event, 'workspace:one')).toThrow('profile is not ready')
+    expect(harness.resolveProfile).not.toHaveBeenCalled()
+    expect(harness.browserFromPartition).not.toHaveBeenCalled()
+
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    expect(harness.resolveProfile).toHaveBeenCalledExactlyOnceWith(alias)
+    const partition = `persist:dsh-sidebar-browser-profile-v1-${createHash('sha256').update(realpathSync(profile)).digest('hex')}`
+    expect(() => acquire({ sender, senderFrame: { url: sender.mainFrame.url } }, 'workspace:one')).toThrow('unowned renderer')
+    expect(() => acquire({ ...event, sender: {} }, 'workspace:one')).toThrow('unowned renderer')
+    expect(harness.browserFromPartition).not.toHaveBeenCalled()
+    expect(acquire(event, 'workspace:one')).toMatchObject({ partition })
+    expect(acquire(event, 'workspace:two')).toMatchObject({ partition })
+    expect(harness.browserFromPartition).toHaveBeenCalledExactlyOnceWith(partition)
+  })
+
+  it('does not start the Host or reserve sidebar guests when profile resolution fails', async () => {
+    harness.resolveProfile.mockRejectedValueOnce(new Error('profile cannot be resolved'))
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    harness.prepared.resolve()
+    await harness.dialogShown.promise
+    const sender = harness.windows[0]!.webContents
+    const acquire = harness.handlers.get(DESKTOP_IPC.browserAcquire)!
+    expect(() => acquire({ sender, senderFrame: sender.mainFrame }, 'workspace:one')).toThrow('profile is not ready')
+    expect(harness.browserFromPartition).not.toHaveBeenCalled()
+    expect(harness.hosts).toHaveLength(0)
+  })
   it.each([true, false])('selects the package manager before Host startup (packaged=%s)', async (packaged) => {
     harness.app.isPackaged = packaged
     await readyForUpdate()
