@@ -47,6 +47,8 @@ const LEADING_HTTP_STATUS = /^[45]\d\d\b/
 // If pi-ai ever forwards the original Error (or a fetch/dispatcher hook that lets
 // us capture the cause ourselves), classify on `code`/`cause` instead of text.
 function classifyPiAiError(message: string): BuiltinLlmFailureCode {
+  // The close reason may quote text that otherwise matches the HTTP rules.
+  if (/^WebSocket closed 1012(?:\s|$)/u.test(message)) return 'TRANSPORT'
   const statusSource = LEADING_HTTP_STATUS.exec(message)?.[0] ?? message
   if (/\b(?:401|403)\b/.test(statusSource)) return 'AUTH'
   if (isQuotaExceededError(message)) return QUOTA_EXCEEDED_CODE

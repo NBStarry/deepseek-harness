@@ -1,0 +1,6 @@
+# Keep workspace instruction discovery inside the synthetic snapshot workspace.
+- id: agent-instructions
+  name: '@deepseek-ai/dsh-agent-instructions'
+  config:
+    maxBytes: 65536
+    projectRootMarkers: ['.snapshot-patches']
