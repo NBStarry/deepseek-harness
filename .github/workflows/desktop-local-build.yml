@@ -1,0 +1,193 @@
+name: Desktop Local Unsigned Build
+
+# Fork-only candidate archive. This does not replace the upstream signed release workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Full lowercase 40-character commit SHA in this fork
+        type: string
+        required: true
+      build_version:
+        description: Exact candidate version, e.g. 0.2.3-alpha.3.local.1.0
+        type: string
+        required: true
+      include_cua:
+        description: Opt in to building and verifying an ad-hoc arm64 CUA helper (does not enable the plugin)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-local-unsigned
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.repository == 'NBStarry/deepseek-harness' && github.event.repository.fork }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: ${{ inputs.source_ref }}
+      BUILD_VERSION: ${{ inputs.build_version }}
+      INCLUDE_CUA: ${{ inputs.include_cua }}
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - name: Require hosted Apple Silicon and a fixed commit
+        run: |
+          [[ "$RUNNER_ENVIRONMENT" = github-hosted && "$(uname -m)" = arm64 ]] || { echo 'mac-arm64 requires a GitHub-hosted Apple Silicon runner' >&2; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_ref must be a full lowercase commit SHA' >&2; exit 1; }
+
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - name: Verify checkout and package manager pin
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          node -e 'if (require("./package.json").packageManager !== "pnpm@11.28.5") throw Error("unexpected candidate packageManager pin")'
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24.22.3'
+
+      - name: Install locked dependencies
+        run: |
+          test "$(node --version)" = v24.22.3
+          test "$(pnpm --version)" = 11.28.5
+          pnpm install --frozen-lockfile
+
+      - name: Validate build version and unsigned toolchain
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs'
+          import { validateDesktopBuildVersion } from './apps/desktop/scripts/desktop-build-version.mjs'
+          const product = JSON.parse(readFileSync('apps/desktop/package.json', 'utf8')).version
+          const prefix = (product.includes('-') ? product : `${product}-test`) + '.local.'
+          const version = process.env.BUILD_VERSION
+          if (!version.startsWith(prefix) || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(version.slice(prefix.length))
+              || validateDesktopBuildVersion(version, product) !== version) {
+            throw Error(`build_version must be ${prefix}<x>.<y>`)
+          }
+          JS
+          pnpm run package:desktop:mac:arm64:unsigned -- --check --dir --build-version "$BUILD_VERSION"
+
+      - name: Build the opt-in ad-hoc CUA helper
+        if: inputs.include_cua
+        run: |
+          native=packages/experimental/cua-macos/native
+          test ! -e "$native/bin"
+          test ! -L "$native/bin"
+          xcrun python3 "$native/build_app.py" --arch arm64 --variant release --identity - \
+            --scratch-path "$RUNNER_TEMP/cua-swift" --output-directory "$native/bin/darwin-arm64"
+
+      - name: Package unsigned desktop app
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          pnpm run package:desktop:mac:arm64:unsigned -- --dir --build-version "$BUILD_VERSION" | tee "$RUNNER_TEMP/desktop-package.log"
+
+      - name: Verify candidate and create archive
+        id: archive
+        run: |
+          app='apps/desktop/.desktop-build/targets/mac-arm64/unsigned-artifacts/mac-arm64/DeepSeek Harness.app'
+          resources="$app/Contents/Resources"
+          plist="$app/Contents/Info.plist"
+          plist_value() { /usr/libexec/PlistBuddy -c "Print :$2" "$1"; }
+          test -d "$app"
+          test ! -L "$app"
+          test "$(plist_value "$plist" CFBundleIdentifier)" = com.deepseek.harness
+          test "$(plist_value "$plist" CFBundleShortVersionString)" = "$BUILD_VERSION"
+          test "$(plist_value "$plist" CFBundleExecutable)" = 'DeepSeek Harness'
+          test "$(lipo -archs "$app/Contents/MacOS/DeepSeek Harness")" = arm64
+          test ! -e "$resources/app-update.yml"
+          test ! -L "$resources/app-update.yml"
+          codesign --verify --deep --strict "$app"
+          signature=$(codesign -dv --verbose=2 "$app" 2>&1)
+          test "$(sed -n '/^Signature=/p' <<<"$signature")" = Signature=adhoc
+
+          helpers=$(find "$app" -name 'DSH Computer Use.app' -print)
+          if [ "$INCLUDE_CUA" = true ]; then
+            helper_root="$resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/darwin-arm64"
+            receipt="$helper_root/current.json"
+            test -f "$receipt"
+            test ! -L "$receipt"
+            generation=$(node -e 'const {bundle, ...rest} = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (typeof bundle !== "string" || !/^[a-f0-9]{64}$/.test(bundle) || Object.keys(rest).length) process.exit(1); console.log(bundle)' "$receipt")
+            helper="$helper_root/$generation/DSH Computer Use.app"
+            test "$helpers" = "$helper"
+            test -d "$helper"
+            test ! -L "$helper"
+            exe="$helper/Contents/MacOS/dsh-cua-native"
+            test -x "$exe"
+            test ! -L "$exe"
+            test "$(plist_value "$helper/Contents/Info.plist" CFBundleIdentifier)" = com.deepseek.harness.computer-use
+            test "$(plist_value "$helper/Contents/Info.plist" CFBundleExecutable)" = dsh-cua-native
+            test "$(lipo -archs "$exe")" = arm64
+            test "$(xxd -p -l 4 "$exe")" = cffaedfe
+            codesign --verify --strict "$helper"
+            codesign --verify --strict "$exe"
+            signature=$(codesign -dv --verbose=2 "$helper" 2>&1)
+            test "$(sed -n '/^Signature=/p' <<<"$signature")" = Signature=adhoc
+          else
+            test -z "$helpers"
+          fi
+
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          export PACKAGING_LOG="$RUNNER_TEMP/desktop-package.log"
+          export ARCHIVE="DeepSeekHarness-$BUILD_VERSION-${SOURCE_SHA:0:12}.zip"
+          output="$RUNNER_TEMP/desktop-local-artifact"
+          mkdir "$output"
+          export RECORD="$output/build-source.json"
+          node --input-type=module <<'JS'
+          import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
+          import { dirname, join, resolve } from 'node:path'
+          const env = process.env
+          const read = path => JSON.parse(readFileSync(path, 'utf8'))
+          const prefix = 'DESKTOP_PACKAGING_RECORD '
+          const paths = readFileSync(env.PACKAGING_LOG, 'utf8').split('\n').filter(line => line.startsWith(prefix))
+          if (paths.length !== 1) throw Error('expected one packaging receipt')
+          const receipt = paths[0].slice(prefix.length).trim()
+          if (resolve(receipt) !== receipt || realpathSync(receipt) !== receipt
+              || dirname(receipt) !== resolve('apps/desktop/.desktop-build/packaging-runs')) throw Error('unexpected packaging receipt path')
+          const run = read(join(receipt, 'run.json'))
+          const result = read(join(receipt, 'result.json'))
+          const expected = { commit: env.SOURCE_SHA, dirty: false, node: 'v24.22.3', version: env.BUILD_VERSION,
+            target: 'mac-arm64', unsigned: true, directory: true, prepareOnly: false }
+          if (Object.entries(expected).some(([key, value]) => run[key] !== value)
+              || result.success !== true
+              || result.artifacts !== resolve('apps/desktop/.desktop-build/targets/mac-arm64/unsigned-artifacts')) {
+            throw Error('packaging receipt status, source, or output mismatch')
+          }
+          const flags = ['timedOut', 'fatalObserved', 'launchError', 'outputError', 'terminationError']
+          const stage = 'exec tsx scripts/smoke-packaged-runtime.ts --unsigned'
+          const events = readFileSync(join(receipt, 'events.jsonl'), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+          if (!events.some(e => e.type === 'stage-end' && e.stage === stage && e.code === 0 && e.signal === null
+              && flags.every(flag => e[flag] === false))) throw Error('packaged-host smoke receipt missing or failed')
+          writeFileSync(env.RECORD, JSON.stringify({ workflow: 'desktop-local-unsigned-build', runId: env.GITHUB_RUN_ID,
+            runAttempt: env.GITHUB_RUN_ATTEMPT, sourceRef: env.SOURCE_SHA, commit: run.commit, dirty: run.dirty,
+            includeCua: env.INCLUDE_CUA === 'true', version: run.version, archive: env.ARCHIVE, runner: 'macos-15',
+            smokeStage: stage }, null, 2) + '\n', { flag: 'wx' })
+          JS
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$output/$ARCHIVE"
+          ( cd "$output"; unzip -tq "$ARCHIVE"; shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"; shasum -a 256 -c "$ARCHIVE.sha256" )
+
+      - name: Upload verified candidate artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-local-${{ inputs.build_version }}
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}/desktop-local-artifact/
