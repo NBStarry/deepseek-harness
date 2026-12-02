@@ -21,6 +21,7 @@ import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-ag
 import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
+  LlmRequestScope,
   createAssistantMessage,
   createDeveloperMessage,
   errorChain,
@@ -426,6 +427,7 @@ export class ReactLoopAgent implements Agent {
     signal.throwIfAborted()
 
     const { assembly } = decision
+    const requestScope = new LlmRequestScope()
     let firstAttempt = true
     while (true) {
       const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
@@ -468,7 +470,7 @@ export class ReactLoopAgent implements Agent {
       )
       let started = false
       try {
-        const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request)
+        const stream = preparedCall?.stream(request, requestScope) ?? this.loopCtx.llm.stream(request, requestScope)
         signal.throwIfAborted()
         live.start()
         started = true

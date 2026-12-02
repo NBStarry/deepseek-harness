@@ -42,6 +42,7 @@ import {
   contentHasImage,
   LlmAdapter,
   LlmError,
+  LlmRequestScope,
 } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
@@ -49,6 +50,7 @@ import type {
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
+  LlmRequestAttempt,
   PreparedAdapterCall,
   ReasoningEffortId as ReasoningEffortIdType,
   ResolvedRetryPolicy,
@@ -58,6 +60,8 @@ import type {
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
+import { localCodexRequest, streamSelectedCodex } from './codex-dispatch.ts'
+import type { CodexAccountDispatch, CodexBinding } from './codex-dispatch.ts'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
 import { requestImageTarget, toPiContext } from './context.ts'
 import { resolveImageRequestBudget } from './image-policy.ts'
@@ -120,6 +124,10 @@ export interface PiAiAdapterOptions {
    * @returns headers to pass to pi-ai after applying Harness attribution.
    */
   prepareHeaders?: (request: PiAiRequestHeaderContext, headers: Headers) => Headers
+  /** Resolve the selected grant for the opted-in native Codex route. */
+  codexAccounts?: CodexAccountDispatch
+  /** Request-local transport for native Codex; defaults to Fetch. */
+  codexFetch?: typeof globalThis.fetch
   /** Resolve the optional durable attachment service at request time. */
   resolveAttachments?: () => AttachmentStore | undefined
   /** Bridge one attachment reference into the current model-tool execution world. */
@@ -281,6 +289,7 @@ function requestHeaders(
  * restart; model descriptors come from the collection those profiles built.
  */
 export class PiAiAdapter extends LlmAdapter {
+  private readonly codexBindings = new WeakMap<LlmRequestScope, { binding: CodexBinding; profile: ResolvedPiAiProviderProfile }>()
   private snapshot: PiAiSnapshot | undefined
 
   constructor(private readonly config: PiAiAdapterOptions) {
@@ -348,7 +357,7 @@ export class PiAiAdapter extends LlmAdapter {
     return Promise.resolve().then(async () => {
       const snapshot = this.current()
       const profile = this.profileOf(snapshot, provider)
-      try { await this.config.resolveApiKey(provider, profile) }
+      try { if (!profile.selectedCodex) await this.config.resolveApiKey(provider, profile) }
       catch (error) {
         // A route whose named key does not resolve cannot serve a request, so it offers no models until the key is stored.
         if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') return []
@@ -397,17 +406,18 @@ export class PiAiAdapter extends LlmAdapter {
     const snapshot = this.current()
     return Promise.resolve({
       model: this.modelInfo(snapshot, provider, model),
-      stream: options => this.streamWithSnapshot(options, snapshot),
+      stream: (options, attempt) => this.streamWithSnapshot(options, snapshot, attempt),
     })
   }
 
-  stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    return this.streamWithSnapshot(options, this.current())
+  stream(options: GenerateOptions, attempt?: LlmRequestAttempt): AsyncIterable<StreamChunk> {
+    return this.streamWithSnapshot(options, this.current(), attempt)
   }
 
   private async * streamWithSnapshot(
     options: GenerateOptions,
     snapshot: PiAiSnapshot,
+    attempt?: LlmRequestAttempt,
   ): AsyncIterable<StreamChunk> {
     if (options.stop !== undefined) {
       throw new LlmError('llm-pi-ai does not support GenerateOptions.stop', 'UNSUPPORTED_OPTION')
@@ -426,14 +436,26 @@ export class PiAiAdapter extends LlmAdapter {
       && tools.every(tool => tool.deferLoading === true)
       && options.messages.some(message => message.role === 'developer'
         && message.content.some(block => block.type === 'tool-addition' || block.type === 'tool-removal'))
+    const accounts = profile.selectedCodex ? this.config.codexAccounts : undefined
+    const scope = attempt?.scope ?? new LlmRequestScope()
+    const pinned = this.codexBindings.get(scope)
+    if (pinned !== undefined && (accounts === undefined || pinned.profile !== profile)) {
+      throw new LlmError('The bound Codex route is no longer available', 'INVALID_CONFIG')
+    }
+    if (profile.selectedCodex && accounts === undefined) {
+      throw new LlmError('Codex account selection is unavailable', 'MISSING_CREDENTIAL')
+    }
+    if (profile.selectedCodex && model.api !== 'openai-codex-responses') {
+      throw new LlmError('Codex account selection requires a native Codex model', 'INVALID_CONFIG')
+    }
     const request = needsPlaceholder
       ? { ...options, tools: [ANTHROPIC_TOOL_UPDATE_PLACEHOLDER, ...tools] }
-      : options
+      : accounts === undefined ? options : localCodexRequest(options)
     const reasoning = resolveReasoningLevel(
       model,
       options.reasoningEffort ?? profile.reasoning,
     )
-    const apiKey = await this.config.resolveApiKey(options.provider, profile)
+    const apiKey = accounts === undefined ? await this.config.resolveApiKey(options.provider, profile) : undefined
 
     const consumer = new AbortController()
     const upstream = options.signal === undefined
@@ -470,14 +492,26 @@ export class PiAiAdapter extends LlmAdapter {
       const { context, digest } = bindThinkingToPrefix(converted, model.api, prefixDigests, manualThinking, (count) => {
         this.config.onThinkingOmitted?.({ provider: options.provider, model: options.model, count })
       })
-      const events = snapshot.models.streamSimple(model, context, {
+      const streamOptions: SimpleStreamOptions = {
         ...profileOptions(profile, reasoning, apiKey),
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
-        ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+        ...accounts !== undefined || options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
         signal: watchdog.signal,
         headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
-      })
+      }
+      const stream = (opts: SimpleStreamOptions) => snapshot.models.streamSimple(model, context, opts)
+      const events = accounts === undefined ? stream(streamOptions)
+        : streamSelectedCodex(accounts, streamOptions, stream, {
+          get: () => this.codexBindings.get(scope)?.binding,
+          bind: (binding) => {
+            if (this.config.profiles().get(options.provider) !== profile) {
+              throw new LlmError('The native Codex route changed before dispatch', 'INVALID_CONFIG')
+            }
+            attempt?.bind()
+            this.codexBindings.set(scope, { binding, profile })
+          },
+        }, this.config.codexFetch)
       const iterator = toStreamChunks(events, model.contextWindow, options.signal, model.id, digest)[Symbol.asyncIterator]()
       let exhausted = false
       try {

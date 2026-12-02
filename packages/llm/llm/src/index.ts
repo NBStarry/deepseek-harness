@@ -147,6 +147,32 @@ export class LlmError extends HarnessError {
   }
 }
 
+/** Host-only identity shared by the attempts of one logical generation. */
+export class LlmRequestScope {
+  #registration?: AdapterRegistration
+
+  /** Check a previously bound attempt before this adapter can run. */
+  assertRegistration(registration: AdapterRegistration | undefined): void {
+    if (this.#registration !== undefined && this.#registration !== registration) {
+      throw new LlmError('The bound model route changed before retry; start a new request', 'INVALID_CONFIG')
+    }
+  }
+
+  /** Bind the registration used by the adapter’s first send. */
+  bindRegistration(registration: AdapterRegistration): void {
+    this.assertRegistration(registration)
+    this.#registration ??= registration
+  }
+}
+
+/** Host-only adapter access to a logical generation. */
+export interface LlmRequestAttempt {
+  /** The identity reused by retries; never included in model input. */
+  readonly scope: LlmRequestScope
+  /** Confirm that the current route still owns this send and bind it to the scope. */
+  bind(): void
+}
+
 /** One model call whose config and adapter registration were resolved together. */
 export interface PreparedLlmCall {
   /** Detached, deep-frozen config with any adapter-owned default materialized. */
@@ -168,9 +194,10 @@ export interface PreparedLlmCall {
    * preparation. The request's call-config fields must match {@link config};
    * reuse or mismatch fails with `INVALID_PREPARED_CALL`.
    * @param options - fully assembled request carrying the prepared config.
+   * @param scope - optional identity shared with other attempts of this logical generation.
    * @returns the chunk stream, including the `llm/stream` waterfall.
    */
-  stream(options: GenerateOptions): AsyncIterable<StreamChunk>
+  stream(options: GenerateOptions, scope?: LlmRequestScope): AsyncIterable<StreamChunk>
 }
 
 /** One adapter-owned model-resolution generation bound to its eventual stream call. */
@@ -178,7 +205,7 @@ export interface PreparedAdapterCall {
   /** Exact model metadata from the same adapter generation as {@link stream}. */
   readonly model: LlmResolvedModelInfo
   /** Dispatch through that generation without re-reading dynamic connection facts. */
-  stream(options: GenerateOptions): AsyncIterable<StreamChunk>
+  stream(options: GenerateOptions, attempt?: LlmRequestAttempt): AsyncIterable<StreamChunk>
 }
 
 /**
@@ -272,16 +299,17 @@ export abstract class LlmAdapter {
   async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
     return {
       model: await this.resolveModel(provider, model, signal),
-      stream: options => this.stream(options),
+      stream: (options, attempt) => this.stream(options, attempt),
     }
   }
 
   /**
    * Stream one model call as raw chunks. The only required method.
    * @param options - the fully-assembled request; implementations must honor `options.signal`.
+   * @param attempt - private host identity and registration binding, when dispatched by the runtime.
    * @returns the chunk stream, obeying the adapter contract documented on `StreamChunk`.
    */
-  abstract stream(options: GenerateOptions): AsyncIterable<StreamChunk>
+  abstract stream(options: GenerateOptions, attempt?: LlmRequestAttempt): AsyncIterable<StreamChunk>
 }
 
 /**
@@ -991,7 +1019,7 @@ export class LlmRuntime extends TypertRemoteService {
         : { inputModalities: Object.freeze([...modelInfo.inputModalities]) },
       ...modelInfo.systemPromptUpdate === undefined ? {} : { systemPromptUpdate: modelInfo.systemPromptUpdate },
       ...modelInfo.toolUpdate === undefined ? {} : { toolUpdate: modelInfo.toolUpdate },
-      stream: (options: GenerateOptions): AsyncIterable<StreamChunk> => {
+      stream: (options: GenerateOptions, scope?: LlmRequestScope): AsyncIterable<StreamChunk> => {
         if (dispatched) {
           throw new LlmError('a prepared LLM call can only be dispatched once', 'INVALID_PREPARED_CALL')
         }
@@ -1002,11 +1030,11 @@ export class LlmRuntime extends TypertRemoteService {
           )
         }
         dispatched = true
-        return this.streamWithRegistration(options, {
+        return this.streamWithRegistration(options, scope, {
           registration,
           config: resolvedConfig,
           modelInfo,
-          dispatch: options => adapterCall.stream(options),
+          dispatch: (options, attempt) => adapterCall.stream(options, attempt),
         })
       },
     })
@@ -1062,20 +1090,23 @@ export class LlmRuntime extends TypertRemoteService {
    */
   private async * adapterStream(
     options: GenerateOptions,
+    scope: LlmRequestScope,
     prepared?: PreparedDispatch,
   ): AsyncGenerator<StreamChunk> {
     let iterator: AsyncIterator<StreamChunk>
     try {
       const registration = prepared?.registration ?? this.registration(options.provider)
+      scope.assertRegistration(this.adapters.get(options.provider))
+      scope.assertRegistration(registration)
       const adapter = registration.adapter
       let modelInfo: LlmResolvedModelInfo
       let resolvedConfig: LlmCallConfig
-      let dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+      let dispatch: PreparedDispatch['dispatch']
       if (prepared === undefined) {
         const adapterCall = await adapter.prepareCall(options.provider, options.model, options.signal)
         modelInfo = this.normalizeModelInfo(registration, options.model, adapterCall.model)
         resolvedConfig = this.resolveCallWithInfo(options, modelInfo).config
-        dispatch = options => adapterCall.stream(options)
+        dispatch = (options, attempt) => adapterCall.stream(options, attempt)
       } else {
         modelInfo = prepared.modelInfo
         resolvedConfig = prepared.config
@@ -1114,7 +1145,15 @@ export class LlmRuntime extends TypertRemoteService {
         }
         if (Object.isFrozen(resolvedOptions)) deepFreeze(projectedOptions)
       }
-      const stream = dispatch(this.forAdapter(projectedOptions, adapter))
+      const stream = dispatch(this.forAdapter(projectedOptions, adapter), {
+        scope,
+        bind: () => {
+          if (this.adapters.get(options.provider) !== registration) {
+            throw new LlmError('The model route changed before dispatch; start a new request', 'INVALID_CONFIG')
+          }
+          scope.bindRegistration(registration)
+        },
+      })
       iterator = stream[Symbol.asyncIterator]()
     } catch (error: unknown) {
       yield adapterFailureChunk(error, options.signal)
@@ -1160,21 +1199,23 @@ export class LlmRuntime extends TypertRemoteService {
    * finish chunks; middleware, nested-call, cleanup, and consumer failures
    * remain thrown.
    * @param options - the full request; `options.provider` selects the adapter.
+   * @param scope - optional identity shared with other attempts of this logical generation.
    * @returns the chunk stream, possibly wrapped by `llm/stream` listeners.
    */
-  stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    return this.streamWithRegistration(options)
+  stream(options: GenerateOptions, scope?: LlmRequestScope): AsyncIterable<StreamChunk> {
+    return this.streamWithRegistration(options, scope)
   }
 
   private streamWithRegistration(
     options: GenerateOptions,
+    scope = new LlmRequestScope(),
     prepared?: PreparedDispatch,
   ): AsyncIterable<StreamChunk> {
     return this.ctx.waterfall(
       this,
       'llm/stream',
       options,
-      () => this.adapterStream(options, prepared),
+      () => this.adapterStream(options, scope, prepared),
     )
   }
 }
@@ -1211,7 +1252,7 @@ interface PreparedDispatch {
   readonly registration: AdapterRegistration
   readonly config: LlmCallConfig
   readonly modelInfo: LlmResolvedModelInfo
-  readonly dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+  readonly dispatch: (options: GenerateOptions, attempt: LlmRequestAttempt) => AsyncIterable<StreamChunk>
 }
 
 export default LlmRuntime

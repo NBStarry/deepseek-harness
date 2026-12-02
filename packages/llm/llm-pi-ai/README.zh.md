@@ -149,6 +149,8 @@ profile 的 `models` 列表会替换而非扩展路由的已安装目录；每�
 
 插件会回答「该提供方可以提供哪些模型？」，供配置界面正在编辑或起草的路由使用。已安装目录提供的路由直接由目录回答，不发网络请求，并将其 `input` 数组保留为发现结果的 `inputModalities`；只有目录未描述的路由才会经网络询问。`openai-completions` 与 `openai-responses` 使用带 bearer 鉴权的 `GET {baseURL}/models`，`anthropic-messages` 则以 `x-api-key` 和 `anthropic-version` 使用原生 `GET /v1/models?limit=1000` 语义；其列表 URL 接受带或不带末尾 `/v1` 的 API 根地址，因为网关文档两种写法都会发布，且只有该列表 URL 会归一化这一段，模型请求收到的仍是配置原样的 `baseURL`。`google-generative-ai` 以 `x-goog-api-key` 使用 `GET {baseURL}/models?pageSize=1000`，因为其 `baseURL` 已包含 API 版本，例如 `/v1beta`。已配置且具名的路由会在 Host 内部提供已存凭据与 profile `headers`，因此通过 `cordis.patch.yml` 或 Cordis 配置设置的部署标头可以到达模型发现请求，但不会成为发现请求或 Models 页面的字段；表单中新键入的密钥仍优先于已存凭据。解析器接受标准 `data` 数组或富信息 `models` 对象，并归一化每个候选的 id、显示名、上下文窗口与最大输出 token 数；Anthropic 的 `max_input_tokens` 与 `max_tokens` 会进入相同容量字段，即使对象条目点名了另一个规范 id，对象键仍是请求 id，原始类型的对象属性会被忽略，缺失的显示名则回退到该请求 id。Gemini 的回答则是 `models` 数组：每个 `name` 去掉 `models/` 前缀后成为请求 id，`displayName`、`inputTokenLimit` 与 `outputTokenLimit` 填入相同字段，`supportedGenerationMethods` 不含 `generateContent` 的条目会被跳过。回答是界面可以提供给用户采纳的候选元数据——不存储任何内容，`cordis.patch.yml` 仍然是决定路由服务内容的唯一事实。
 
+在适配器条目中设置 `codexAccounts: true`，可在原生 `openai-codex` 路由上使用当前配置档的账户选择。需挂载凭据服务和存储域服务；可由提供方字典或实际生效的提供方条目声明路由，但不得覆盖 `api`、`baseURL` 或 `apiKeyEnv`。登录只保存授权，不自动切换账户。首次 HTTP 发送为当前逻辑请求绑定账户，涵盖同一 Agent 步骤的重试。首次发送前切换会采用新选择；发送后切换只影响后续请求。路由被替换或授权被撤销后，重试停止，不会使用其他账户发送。账户管理服务只公开脱敏状态；选定授权缺失或不可用时，请求失败，而不是改用其他账户。选定账户的请求使用 SSE，重放可见历史和工具结果，但不重放原生响应 ID、签名推理或会话缓存键。
+
 ### 失败与恢复
 
 以 `WebSocket closed 1012` 报告的 WebSocket 服务重启映射为 `TRANSPORT`，可由提供方的普通重试策略处理。原始错误消息会保留；其他数字关闭码不会仅因 WebSocket 关闭就变为可重试错误。[请求恢复](../llm-retry/README.zh.md)在同一轮次中重试失败的模型请求，不重新执行此前已完成的工具操作。
