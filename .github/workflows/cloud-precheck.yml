@@ -81,20 +81,17 @@ jobs:
       - name: Checkout baseline
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.base }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5.0.0
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-
-      - name: Setup pnpm
-        run: |
-          corepack enable
-          corepack prepare pnpm@11.28.5 --activate
-          pnpm --version
+          cache: pnpm
 
       - name: Trusted gate definition
         id: gate
@@ -110,6 +107,10 @@ jobs:
           echo "workflow_sha256=$workflow_sha" >> "$GITHUB_OUTPUT"
           echo "receipt_sha256=$receipt_sha" >> "$GITHUB_OUTPUT"
           echo "reconstruct_sha256=$reconstruct_sha" >> "$GITHUB_OUTPUT"
+          if [ "$(git rev-parse HEAD)" != "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            git checkout --quiet --detach "$BASE"
+          fi
           # job-level env cannot read the runner context; publish the candidate directory to
           # later steps through the environment file instead.
           echo "CANDIDATE_DIR=$RUNNER_TEMP/candidate" >> "$GITHUB_ENV"
@@ -182,4 +183,4 @@ jobs:
           name: cloud-precheck-${{ inputs.candidate_commit }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/receipt.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3

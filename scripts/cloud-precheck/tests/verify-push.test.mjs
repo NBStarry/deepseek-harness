@@ -548,6 +548,11 @@ test('workflow fixes ubuntu-24.04, seven inputs, ten steps, and exact ABI checks
   assert.match(script, /VERSION_ID.*24\.04/u)
   assert.match(script, /RUNNER_LABEL=ubuntu-24\.04/u)
   assert.doesNotMatch(script, /ImageOS|ImageVersion|inputs\./u)
+  assert.match(workflow, /fetch-depth:\s*1/u)
+  assert.doesNotMatch(workflow, /fetch-depth:\s*0/u)
+  assert.match(workflow, /git fetch --no-tags --depth=1 origin "\$BASE"/u)
+  assert.match(workflow, /cache:\s*pnpm/u)
+  assert.match(workflow, /retention-days:\s*3\b/u)
 })
 
 test('Ubuntu first step executes real logic with fixture os-release and fake absolute uname', () => {

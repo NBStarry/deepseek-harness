@@ -23,7 +23,7 @@ on:
       retention_days:
         description: '产物保留天数'
         type: string
-        default: '14'
+        default: '3'
         required: false
 
 permissions:
@@ -60,7 +60,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_ref }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Record source facts
         id: facts
@@ -74,16 +74,14 @@ jobs:
           fi
           echo "构建源：$(git rev-parse --short HEAD)"
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5.0.0
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-
-      - name: Setup pnpm
-        run: |
-          corepack enable
-          corepack prepare pnpm@11.28.5 --activate
-          pnpm --version
+          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

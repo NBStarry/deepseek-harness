@@ -35,7 +35,7 @@ const primaryDefinition = Object.freeze({
 
 const ubuntuDefinition = Object.freeze({
   name: 'ubuntu-24.04',
-  workflowFileSha256: '0b5dd54d3f72186d53907724606613634b87787b5e521ef0231d1bc662f6c7b6',
+  workflowFileSha256: '4b9c6931cba795fa5a3e7359925d376326e0901239d557d2b8e886af7c507816',
   receiptScriptSha256: 'f8ddaf373cbc7700b864a3179a04ae7ceb64f7e0161c93b7cf0a45bed18c9874',
   reconstructScriptSha256: '7d0a00313a25768fe9f7be7ad7777abfb26ff6a4b9002b8c84f3a033cc36b2bf',
   runnerLabel: 'ubuntu-24.04',
@@ -54,8 +54,8 @@ export const PINS = Object.freeze({
   requiredJob: 'precheck',
   requiredTailSteps: Object.freeze([
     'Checkout baseline',
-    'Setup Node',
     'Setup pnpm',
+    'Setup Node',
     'Trusted gate definition',
     'Reconstruct and verify candidate',
     'Install dependencies',
