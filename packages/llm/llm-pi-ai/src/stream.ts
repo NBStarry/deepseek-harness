@@ -37,6 +37,7 @@ export function mapUsage(usage: PiUsage): TokenUsage {
 // upstream's 401, so when a message leads with a status the status rules read
 // only that status; other wordings scan the whole message.
 const LEADING_HTTP_STATUS = /^[45]\d\d\b/
+const WEBSOCKET_RESTART = /^WebSocket closed 1012(?:\s|$)/u
 
 /**
  * Read a failure that never produced an HTTP status from its wording.
@@ -47,6 +48,7 @@ const LEADING_HTTP_STATUS = /^[45]\d\d\b/
  * @returns the transport-level code the wording names, when it names one.
  */
 function transportCode(message: string): Extract<BuiltinLlmFailureCode, 'TIMEOUT' | 'TRANSPORT'> | undefined {
+  if (WEBSOCKET_RESTART.test(message)) return 'TRANSPORT'
   if (/\btime(?:d)?\s*out\b|timeout/i.test(message)) return 'TIMEOUT'
   // A stream truncated before the provider's terminal event: each pi-ai provider
   // throws its own wording when the wire closes mid-response without a terminal
@@ -74,6 +76,8 @@ function transportCode(message: string): Extract<BuiltinLlmFailureCode, 'TIMEOUT
  * @returns the harness failure code.
  */
 function classifyPiAiError(message: string, status?: number, rawStopReason?: string): BuiltinLlmFailureCode {
+  // A restart reason can quote an unrelated HTTP status.
+  if (status === undefined && WEBSOCKET_RESTART.test(message)) return 'TRANSPORT'
   // Not every protocol leads its text with the status: `openai-responses`
   // renders `<provider> API error (<status>): <body>` and Gemini renders the
   // JSON body alone, so a reported status replaces the scan of quoted bodies.
