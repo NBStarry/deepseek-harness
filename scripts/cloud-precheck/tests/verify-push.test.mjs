@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { PINS, parsePushUpdates, repositorySlug, verifyPinnedDefinition, verifyPush } from '../verify-push.mjs'
+import { PINS, parsePushUpdates, repositorySlug, verifyLocalPush, verifyPinnedDefinition, verifyPush } from '../verify-push.mjs'
 import { RECEIPT_SCHEMA, serializeReceipt, sha256 } from '../receipt.mjs'
 
 const zero = '0'.repeat(40)
@@ -320,7 +320,7 @@ test('allows deletions explicitly and peels annotated tags', () => {
       cwd: f.repo, remote: approvedRemote, stdinText: `(delete) ${zero} refs/heads/old ${f.base}\n`, runId: 77, gh: state.gh, log: message => { messages.push(message) },
     })
     assert.equal(deleted.length, 0)
-    assert.match(messages.join('\n'), /no receipt required/u)
+    assert.match(messages.join('\n'), /no check required/u)
     git(f.repo, 'tag', '-a', 'v1', '-m', 'tagged')
     const tag = git(f.repo, 'rev-parse', 'v1')
     assert.notEqual(tag, f.tip)
@@ -360,27 +360,85 @@ test('refuses a malformed pre-push line', () => {
   assert.equal(parsePushUpdates(`refs/heads/a ${'a'.repeat(40)} refs/heads/a ${zero}\n`).length, 1)
 })
 
-test('executes as a symlinked entry point and fails closed without a run or a valid target', () => {
+test('local pre-push mode admits checked-out clean fast-forward tips and deletions without gh', () => {
+  const f = fixture()
+  try {
+    const checked = []
+    const verified = verifyLocalPush({
+      cwd: f.repo,
+      remote: approvedRemote,
+      stdinText: push({ tip: f.tip, remote: f.base }),
+      runCheck: cwd => { checked.push(cwd) },
+      log: () => {},
+    })
+    assert.deepEqual(verified, [{ tip: f.tip }])
+    assert.deepEqual(checked, [f.repo])
+
+    const deleted = verifyLocalPush({
+      cwd: f.repo,
+      remote: approvedRemote,
+      stdinText: `(delete) ${zero} refs/heads/old ${f.base}\n`,
+      runCheck: () => { throw new Error('deletions must not run local typecheck') },
+      log: () => {},
+    })
+    assert.deepEqual(deleted, [])
+
+    // Untracked files do not block local typecheck; tracked edits do.
+    writeFileSync(join(f.repo, 'untracked.tmp'), 'ok\n')
+    assert.equal(verifyLocalPush({
+      cwd: f.repo, remote: approvedRemote, stdinText: push({ tip: f.tip }), runCheck: () => {}, log: () => {},
+    }).length, 1)
+
+    writeFileSync(join(f.repo, 'file.txt'), 'dirty\n')
+    assert.throws(() => verifyLocalPush({
+      cwd: f.repo, remote: approvedRemote, stdinText: push({ tip: f.tip }), runCheck: () => {}, log: () => {},
+    }), /uncommitted changes to tracked files/u)
+    git(f.repo, 'checkout', '--', 'file.txt')
+
+    // Rejects non-HEAD tip, non-fast-forward update, and foreign target.
+    git(f.repo, 'checkout', '-q', '--detach', f.base)
+    assert.throws(() => verifyLocalPush({
+      cwd: f.repo, remote: approvedRemote, stdinText: push({ tip: f.tip }), runCheck: () => {}, log: () => {},
+    }), /is not checked out at HEAD/u)
+    git(f.repo, 'checkout', '-q', 'main')
+    assert.throws(() => verifyLocalPush({
+      cwd: f.repo, remote: approvedRemote, stdinText: push({ tip: f.base, remote: f.tip }), runCheck: () => {}, log: () => {},
+    }), /non-fast-forward/u)
+    assert.throws(() => verifyLocalPush({
+      cwd: f.repo, remote: { name: 'origin', url: 'git@github.com:someone/else.git' }, stdinText: push({ tip: f.tip }), runCheck: () => {}, log: () => {},
+    }), /not the approved repository/u)
+  } finally { f.cleanup() }
+})
+
+test('executes as a symlinked entry point and fails closed across local and cloud modes', () => {
   const f = fixture()
   try {
     const mirror = join(f.root, 'gate-link.mjs')
     symlinkSync(join(repoRoot, 'scripts', 'cloud-precheck', 'verify-push.mjs'), mirror)
-    const invoke = (args, env) => spawnSync('node', [mirror, ...args], {
+    const invoke = (args, env, input = '') => spawnSync('node', [mirror, ...args], {
       cwd: f.repo,
-      input: '',
+      input,
       encoding: 'utf8',
       env: { ...process.env, PATH: process.env.PATH, ...env },
     })
-    const missingRun = invoke(['origin', approvedUrl], {})
-    assert.notEqual(missingRun.status, 0, 'a symlinked gate must not exit zero without a run id')
-    assert.match(missingRun.stderr, /DSH_CLOUD_PRECHECK_RUN/u)
+    const localEmptyStdin = invoke(['origin', approvedUrl], { DSH_CLOUD_PRECHECK_RUN: '' })
+    assert.notEqual(localEmptyStdin.status, 0, 'local mode must not exit zero without ref updates')
+    assert.match(localEmptyStdin.stderr, /no ref updates/u)
+    const localMissingDeps = invoke(['origin', approvedUrl], { DSH_CLOUD_PRECHECK_RUN: '' }, push({ tip: f.tip }))
+    assert.notEqual(localMissingDeps.status, 0, 'local mode must fail closed when dependencies are absent')
+    assert.match(localMissingDeps.stderr, /requires installed dependencies/u)
+    const localDelete = invoke(['origin', approvedUrl], { DSH_CLOUD_PRECHECK_RUN: '' }, `(delete) ${zero} refs/heads/old ${f.base}\n`)
+    assert.equal(localDelete.status, 0, localDelete.stderr)
+    const badRun = invoke(['origin', approvedUrl], { DSH_CLOUD_PRECHECK_RUN: 'abc' })
+    assert.notEqual(badRun.status, 0, 'cloud mode must reject malformed run ids')
+    assert.match(badRun.stderr, /DSH_CLOUD_PRECHECK_RUN/u)
     const missingConfig = invoke(['origin', approvedUrl], { DSH_CLOUD_PRECHECK_RUN: '77' })
-    assert.notEqual(missingConfig.status, 0, 'a symlinked gate must not exit zero without GH_CONFIG_DIR')
+    assert.notEqual(missingConfig.status, 0, 'cloud mode must not exit zero without GH_CONFIG_DIR')
     assert.match(missingConfig.stderr, /GH_CONFIG_DIR/u)
     const emptyStdin = invoke(['origin', approvedUrl], {
       DSH_CLOUD_PRECHECK_RUN: '77', GH_CONFIG_DIR: '/nonexistent-config-dir',
     })
-    assert.notEqual(emptyStdin.status, 0, 'a symlinked gate must not exit zero without ref updates')
+    assert.notEqual(emptyStdin.status, 0, 'cloud mode must not exit zero without ref updates')
     assert.match(emptyStdin.stderr, /no ref updates/u)
     const foreignTarget = invoke(['origin', 'git@github.com:someone/else.git'], {
       DSH_CLOUD_PRECHECK_RUN: '77', GH_CONFIG_DIR: '/nonexistent-config-dir',

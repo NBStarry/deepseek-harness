@@ -45,9 +45,8 @@ pre-merge-commit:
 
 pre-push:
   jobs:
-    # The gate proves the exact pushed commit ran the repository typecheck on a hosted
-    # runner; it fails closed when no verified receipt exists. See
-    # scripts/cloud-precheck/README.md.
-    - name: cloud precheck receipt
+    # By default, verify push target, fast-forward ancestry, and local typecheck (0 cloud minutes).
+    # Set DSH_CLOUD_PRECHECK_RUN=<run_id> to verify an explicit GitHub Actions cloud precheck receipt.
+    - name: pre-push gate
       use_stdin: true
       run: node scripts/cloud-precheck/verify-push.mjs '{1}' '{2}'
