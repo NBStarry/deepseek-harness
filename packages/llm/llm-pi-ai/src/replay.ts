@@ -35,6 +35,8 @@ export interface PiAiReplayResponse {
   stopReason: AssistantMessage['stopReason']
   /** Digest of the request context this response was generated from; see `prefix-binding.ts`. */
   prefixDigest?: string
+  /** Hash of the selected Codex account, never the grant or raw account id. */
+  accountKey?: string
 }
 
 /** The validated halves of one pi-ai replay envelope. */
@@ -77,9 +79,15 @@ function emptyPiUsage(): PiUsage {
  * @param message - completed native pi-ai assistant response.
  * @param requestedModel - request identity stored in the assistant source; defaults to the native model.
  * @param prefixDigest - digest of the request context, recorded when the protocol binds thinking to it.
+ * @param accountKey - opaque replay key for the Codex grant that was sent.
  * @returns the versioned lossless-JSON replay projection.
  */
-export function toPiReplayState(message: AssistantMessage, requestedModel = message.model, prefixDigest?: string): ReplayEnvelope {
+export function toPiReplayState(
+  message: AssistantMessage,
+  requestedModel = message.model,
+  prefixDigest?: string,
+  accountKey?: string,
+): ReplayEnvelope {
   const response: PiAiReplayResponse = {
     kind: 'pi-ai',
     version: 2,
@@ -91,6 +99,7 @@ export function toPiReplayState(message: AssistantMessage, requestedModel = mess
     ...message.providerThinkingLevel === undefined ? {} : { providerThinkingLevel: message.providerThinkingLevel },
     stopReason: message.stopReason,
     ...prefixDigest === undefined ? {} : { prefixDigest },
+    ...accountKey === undefined || message.api !== 'openai-codex-responses' ? {} : { accountKey },
   }
   return {
     response,
@@ -138,6 +147,9 @@ function readReplayState(value: unknown): PiAiReplayState {
   if (response['responseId'] !== undefined && typeof response['responseId'] !== 'string') return invalidReplay('responseId must be a string')
   if (response['providerThinkingLevel'] !== undefined && typeof response['providerThinkingLevel'] !== 'string') return invalidReplay('providerThinkingLevel must be a string')
   if (response['prefixDigest'] !== undefined && typeof response['prefixDigest'] !== 'string') return invalidReplay('prefixDigest must be a string')
+  if (response['accountKey'] !== undefined && (typeof response['accountKey'] !== 'string' || !/^[0-9a-f]{16}$/u.test(response['accountKey']))) {
+    return invalidReplay('accountKey must be a 16-digit lowercase hex string')
+  }
   const blocks = envelope['blocks']
   if (!Array.isArray(blocks)) return invalidReplay('blocks must be an array')
   for (const [index, value] of blocks.entries()) {

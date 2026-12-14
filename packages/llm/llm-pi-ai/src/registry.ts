@@ -121,8 +121,8 @@ export function routesInEffect(own: ReadonlyMap<string, ResolvedPiAiProviderProf
   return { profiles, rows: ids }
 }
 
-function resolve(provider: string, profile: PiAiProviderProfile): ResolvedPiAiProviderProfile {
-  return resolveProfiles({ [provider]: structuredClone(profile) }, 'deferred').get(provider) as ResolvedPiAiProviderProfile
+function resolve(provider: string, profile: PiAiProviderProfile, codexAccounts: boolean): ResolvedPiAiProviderProfile {
+  return resolveProfiles({ [provider]: structuredClone(profile) }, 'deferred', codexAccounts).get(provider) as ResolvedPiAiProviderProfile
 }
 
 /** Keeps every provider registration and publishes, per route, the row in effect on each side of its owner's row. */
@@ -136,8 +136,13 @@ export class PiAiProviderRegistry extends Service implements PiAiProviders {
    * @param publish - applies the routes of the rows in effect to the adapter's routes and directory; called
    * only when they changed. A throw rejects the change that produced them and must leave the previously
    * published routes applied.
+   * @param codexAccounts - the adapter row’s opt-in to native Codex account selection.
    */
-  constructor(private readonly owner: Context, private readonly publish: (routes: PiAiRowRoutes) => void) {
+  constructor(
+    private readonly owner: Context,
+    private readonly publish: (routes: PiAiRowRoutes) => void,
+    private readonly codexAccounts = false,
+  ) {
     super(owner, 'piAiProviders')
     // A reconciled profile patch can move rows without restarting them, which changes the row in effect.
     owner.on('app-boot/config-reload', () => {
@@ -153,7 +158,10 @@ export class PiAiProviderRegistry extends Service implements PiAiProviders {
   register(provider: string, profile: PiAiProviderProfile): PiAiProviderRegistration {
     const caller = this.ctx
     const row = caller.fiber.entry?.options.id
-    const routeOf = (next: PiAiProviderProfile): PiAiRowRoute => ({ profile: resolve(provider, next), ...row === undefined ? {} : { row } })
+    const routeOf = (next: PiAiProviderProfile): PiAiRowRoute => ({
+      profile: resolve(provider, next, this.codexAccounts),
+      ...row === undefined ? {} : { row },
+    })
     let registration: Registration | undefined
     const dispose = caller.effect(function* (this: PiAiProviderRegistry) {
       const added: Registration = { provider, route: routeOf(profile), caller, sequence: this.sequence++ }

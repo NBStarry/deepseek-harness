@@ -51,6 +51,9 @@
       "path": "../../settings/settings"
     },
     {
+      "path": "../../storage/storage-domain"
+    },
+    {
       "path": "../../boot/app-boot"
     }
   ]

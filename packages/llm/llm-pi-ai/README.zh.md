@@ -131,6 +131,8 @@ Settings 以条目 id 为每个提供方条目提供独立表单；对由 home p
 
 pi-ai 提供登录的提供方可以通过 harness 授权 seam 登录：流程提供 OAuth 或交互式密钥提示（密钥键入 pi-ai 自己的登录提示，而非设置表单），得到的凭据存储在 harness 凭据存储的 `llm-pi-ai/<provider id>` 记录中。存储的登录在其路由的 `apiKeyEnv` 覆盖之下完成认证，并在存储的跨进程锁下自行刷新；退出登录即删除存储记录。落在记录文法之外——小写连字符标识符——的手工声明路由键无法登录，因为对它的记录写入会以 `LlmError('UNSTORABLE_PROVIDER_ID')` 拒绝；这类路由改用 `apiKeyEnv` 或提供方 ambient 设置认证。
 
+在适配器上设置 `codexAccounts: true`，为原生 `openai-codex` 路由选择当前 profile 的 OAuth 授权。需挂载 credentials 和 storage-domain；该路由的字典配置和生效的提供方行都不能覆盖 `api`、`baseURL` 或 `apiKeyEnv`。首次发送在 WebSocket 载荷交接或显式 SSE 的 fetch 调用时绑定授权。重试保留该授权，遇到撤销或替换则失败。仅复用同账号的原生回放。按账号隔离的会话键区分连接复用、提示缓存和轮次状态请求头。
+
 ### 解析模型目录
 
 profile 的 `models` 列表会替换而非扩展路由的已安装目录；每个条目从同 id 已安装模型取未设置字段的默认值，因此把路由收窄到两个模型、修正一个容量或添加比已安装目录更新的模型都是一行编辑。`modelOverrides` 无需该代价即可重塑个别已安装目录模型——修正一个模型，保留其余三十七个——当它与 `models` 列表并存、位于手工声明路由上、或点名目录未描述的模型时会被拒绝，因为静默不变的模型会成为别人日后寻找的拼写错误。

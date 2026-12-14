@@ -2958,6 +2958,8 @@ export interface Config {
 ```ts config-catalog
 /** Plugin configuration: the provider routes this instance owns. */
 export interface Config {
+  /** Use the profile’s selected account on the native openai-codex route. */
+  codexAccounts?: boolean
   /**
    * pi-ai provider routes, keyed by provider. An empty (or omitted) dict is
    * the dormant settings-driven posture: the adapter mounts with no routes

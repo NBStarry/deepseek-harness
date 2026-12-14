@@ -671,6 +671,8 @@ describe('toPiContext', () => {
     ['non-string provider thinking level', { ...validReplay, response: { ...validResponse, providerThinkingLevel: 1 } }, 'providerThinkingLevel must be a string'],
     ['null provider thinking level', { ...validReplay, response: { ...validResponse, providerThinkingLevel: null } }, 'providerThinkingLevel must be a string'],
     ['non-string prefix digest', { ...validReplay, response: { ...validResponse, prefixDigest: 1 } }, 'prefixDigest must be a string'],
+    ['raw account key', { ...validReplay, response: { ...validResponse, accountKey: 'raw-id' } }, 'accountKey must be a 16-digit lowercase hex string'],
+    ['non-string account key', { ...validReplay, response: { ...validResponse, accountKey: 12 } }, 'accountKey must be a 16-digit lowercase hex string'],
     ['missing blocks', { response: validResponse }, 'blocks must be an array'],
     ['non-array blocks', { ...validReplay, blocks: 'text' }, 'blocks must be an array'],
     ['number block', { ...validReplay, blocks: [1] }, 'block 0 must be an object'],

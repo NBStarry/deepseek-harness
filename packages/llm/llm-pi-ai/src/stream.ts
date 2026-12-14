@@ -245,6 +245,7 @@ export function mapStopReason(message: AssistantMessage, contextWindow?: number,
  * @param prefixDigest - request-context digest recorded for durable replay.
  * @param lastResponse - reads the last HTTP response pi-ai reported for this
  *   call when the stream ends in an error; see {@link mapStopReason}.
+ * @param accountKey - reads the account hash only after the selected grant was sent.
  * @returns the harness chunks, ending with `usage` then `finish`; throws
  *   `LlmError` (`STREAM_CLOSED`) if the source ends without a terminal event, or
  *   `INVALID_TOOL_ARGUMENTS` when completed tool arguments are invalid. Length-limited
@@ -257,6 +258,7 @@ export async function* toStreamChunks(
   requestedModel?: string,
   prefixDigest?: string,
   lastResponse?: () => ProviderResponse | undefined,
+  accountKey?: () => string | undefined,
 ): AsyncGenerator<StreamChunk> {
   // pi-ai contentIndex ↔ our block index map 1:1 (both count blocks from 0
   // in stream order), but we track ids per index for tool calls.
@@ -331,7 +333,7 @@ export async function* toStreamChunks(
         yield {
           type: 'finish',
           reason: mapStopReason(event.message, contextWindow),
-          replayState: toPiReplayState(event.message, requestedModel, prefixDigest),
+          replayState: toPiReplayState(event.message, requestedModel, prefixDigest, accountKey?.()),
         }
         return
       case 'error':
