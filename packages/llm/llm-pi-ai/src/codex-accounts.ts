@@ -192,6 +192,7 @@ class Owner {
             })
             data = unpack(ref, result)
           } finally {
+            // credentials-local notifies record-updated listeners synchronously before modifyRecord resolves.
             if (committedRotation) this.rotating.delete(key)
           }
           version = observed.version

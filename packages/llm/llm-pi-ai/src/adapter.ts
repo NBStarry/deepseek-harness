@@ -572,7 +572,7 @@ export class PiAiAdapter extends LlmAdapter {
               this.codexBindings.set(scope, { binding, profile })
             },
           }, this.codexTurnStates, this.config.codexFetch)
-      const chunks = toStreamChunks(events, model.contextWindow, options.signal, model.id, digest, () => lastResponse, () => {
+      const chunks = toStreamChunks(events, model.contextWindow, options.signal, model.id, () => digest, () => lastResponse, () => {
         const binding = this.codexBindings.get(scope)?.binding
         return binding === undefined ? undefined : codexAccountKey(binding.accountId)
       })

@@ -735,6 +735,21 @@ describe('toStreamChunks', () => {
     content: [{ type: 'toolCall', id: 'call-1', name: 'f', arguments: {} }],
   })
 
+  it('reads the final prefix digest only when a lazily rebuilt stream finishes', async () => {
+    let digest: string | undefined
+    const readDigest = vi.fn(() => digest)
+    async function* rebuilt(): AsyncGenerator<AssistantMessageEvent> {
+      digest = 'a'.repeat(64)
+      yield { type: 'start', partial: assistant() }
+      expect(readDigest).not.toHaveBeenCalled()
+      digest = 'b'.repeat(64)
+      yield { type: 'done', reason: 'stop', message: assistant({ content: [{ type: 'text', text: 'ok' }] }) }
+    }
+    const chunks = await collect(toStreamChunks(rebuilt(), undefined, undefined, undefined, readDigest))
+    expect(readDigest).toHaveBeenCalledOnce()
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', replayState: { response: { prefixDigest: digest } } })
+  })
+
   it('maps text events to text blocks', async () => {
     const done = assistant({ content: [{ type: 'text', text: 'hi' }], usage: usage(3, 2) })
     const chunks = await collect(toStreamChunks(feed(
@@ -1148,6 +1163,17 @@ describe('mapStopReason / mapUsage', () => {
       kind: 'error',
       failure: { message: errorMessage, code: 'PI_AI_ERROR' },
     })
+  })
+
+  it('keeps a 1012 restart retryable after an upgrade or successful HTTP response', async () => {
+    const error = assistant({ stopReason: 'error', errorMessage: 'WebSocket closed 1012 rate limit 401' })
+    for (const status of [101, 200]) {
+      const chunks = await collect(toStreamChunks(
+        feed({ type: 'error', reason: 'error', error }), undefined, undefined, undefined, undefined,
+        () => ({ status, headers: { 'x-request-id': 'req_ws' } }),
+      ))
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', requestId: 'req_ws' } } })
+    }
   })
 
   it('preserves an actual failed response matching the quoted status', () => {

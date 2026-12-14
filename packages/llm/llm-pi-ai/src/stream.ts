@@ -77,7 +77,7 @@ function transportCode(message: string): Extract<BuiltinLlmFailureCode, 'TIMEOUT
  */
 function classifyPiAiError(message: string, status?: number, rawStopReason?: string): BuiltinLlmFailureCode {
   // A restart reason can quote an unrelated HTTP status.
-  if (status === undefined && WEBSOCKET_RESTART.test(message)) return 'TRANSPORT'
+  if ((status === undefined || status < 400) && WEBSOCKET_RESTART.test(message)) return 'TRANSPORT'
   // Not every protocol leads its text with the status: `openai-responses`
   // renders `<provider> API error (<status>): <body>` and Gemini renders the
   // JSON body alone, so a reported status replaces the scan of quoted bodies.
@@ -242,7 +242,7 @@ export function mapStopReason(message: AssistantMessage, contextWindow?: number,
  * @param callerSignal - caller cancellation state; an aborted caller makes any
  *   in-band terminal error an aborted finish.
  * @param requestedModel - request model identity recorded for durable replay.
- * @param prefixDigest - request-context digest recorded for durable replay.
+ * @param prefixDigest - request-context digest or a reader for the final dispatched attempt.
  * @param lastResponse - reads the last HTTP response pi-ai reported for this
  *   call when the stream ends in an error; see {@link mapStopReason}.
  * @param accountKey - reads the account hash only after the selected grant was sent.
@@ -256,7 +256,7 @@ export async function* toStreamChunks(
   contextWindow?: number,
   callerSignal?: AbortSignal,
   requestedModel?: string,
-  prefixDigest?: string,
+  prefixDigest?: string | (() => string | undefined),
   lastResponse?: () => ProviderResponse | undefined,
   accountKey?: () => string | undefined,
 ): AsyncGenerator<StreamChunk> {
@@ -333,7 +333,8 @@ export async function* toStreamChunks(
         yield {
           type: 'finish',
           reason: mapStopReason(event.message, contextWindow),
-          replayState: toPiReplayState(event.message, requestedModel, prefixDigest, accountKey?.()),
+          replayState: toPiReplayState(event.message, requestedModel,
+            typeof prefixDigest === 'function' ? prefixDigest() : prefixDigest, accountKey?.()),
         }
         return
       case 'error':
