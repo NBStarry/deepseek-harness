@@ -1,17 +1,10 @@
 /**
- * Pre-push gate: admit a push only when every pushed tip has a verified cloud precheck receipt.
- *
- * The gate reads git's pre-push ref lines from stdin, resolves each pushed commit, and
- * requires an API-verified GitHub Actions run whose trusted definition, candidate
- * commit, tree, run attempt, job, steps, and artifact agree. Every unknown, missing, or
- * unreachable fact rejects the push: there is no local build fallback and no bypass.
- *
- * Trust boundary: this proves the candidate tree installed and type-checked on a hosted
- * runner under a pinned workflow definition. It cannot prove the candidate's own
- * package scripts were honest; review still owns that.
+ * Pre-push gate: verify push target, fast-forward ancestry, and either local typecheck
+ * (default, zero GitHub Actions minutes) or an explicit cloud precheck receipt when
+ * `DSH_CLOUD_PRECHECK_RUN` is set.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -234,25 +227,12 @@ export function assertApprovedRemote(remote, pins) {
   return { name, url }
 }
 
-/**
- * Admit or reject one push.
- * @param {object} options - Verification inputs.
- * @param {string} options.cwd - Repository the push runs in.
- * @param {string} [options.repository] - `Owner/Repo`; derived from origin when omitted.
- * @param {string} options.stdinText - git pre-push stdin.
- * @param {number} options.runId - Workflow run named by the developer; only locates the run.
- * @param {(args: string[]) => string} options.gh - Authenticated GitHub CLI runner.
- * @param {typeof PINS} [options.pins] - Approved gate definition.
- * @param {(message: string) => void} [options.log] - Progress sink.
- * @returns {{ tip: string; receipt: Record<string, unknown> }[]} Verified tips.
- * @throws If any pushed claim cannot be verified; callers must treat a throw as a rejected push.
- */
-export function verifyPush({ cwd, remote, stdinText, runId, gh, pins = PINS, log = () => {} }) {
+function collectPushTips({ cwd, remote, stdinText, pins, log }) {
   assertApprovedRemote(remote, pins)
   const tips = new Set()
   for (const update of parsePushUpdates(stdinText)) {
     if (zeroSha.test(update.localSha)) {
-      log(`deleting ${update.remoteRef} publishes no commit; no receipt required`)
+      log(`deleting ${update.remoteRef} publishes no commit; no check required`)
       continue
     }
     const tip = git(cwd, ['rev-parse', '--verify', `${update.localSha}^{commit}`])
@@ -270,7 +250,76 @@ export function verifyPush({ cwd, remote, stdinText, runId, gh, pins = PINS, log
     }
     tips.add(tip)
   }
-  if (tips.size > 1) throw new Error('a receipt covers one commit; push one distinct tip per push (multiple refs at the same tip may share it)')
+  return [...tips]
+}
+
+function defaultLocalTypecheck(cwd) {
+  const tsxCli = join(cwd, 'node_modules', 'tsx', 'dist', 'cli.mjs')
+  const buildScript = join(cwd, 'scripts', 'build.ts')
+  if (!existsSync(tsxCli) || !existsSync(buildScript)) {
+    throw new Error('local pre-push typecheck requires installed dependencies (run pnpm install first), or set DSH_CLOUD_PRECHECK_RUN')
+  }
+  execFileSync(process.execPath, [tsxCli, buildScript, '--scope', 'typecheck'], {
+    cwd,
+    stdio: 'inherit',
+    env: process.env,
+  })
+}
+
+/**
+ * Admit or reject one push using local checks (zero GitHub Actions calls).
+ * @param {object} options - Verification inputs.
+ * @param {string} options.cwd - Repository the push runs in.
+ * @param {{ name?: string, url?: string }} options.remote - Hook remote name and URL.
+ * @param {string} options.stdinText - git pre-push stdin.
+ * @param {typeof PINS} [options.pins] - Approved repository target configuration.
+ * @param {(cwd: string) => void} [options.runCheck] - Local verification command; defaults to repository typecheck.
+ * @param {(message: string) => void} [options.log] - Progress sink.
+ * @returns {{ tip: string }[]} Verified tips.
+ * @throws If target, ancestry, checkout state, or local typecheck fails.
+ */
+export function verifyLocalPush({
+  cwd,
+  remote,
+  stdinText,
+  pins = PINS,
+  runCheck = defaultLocalTypecheck,
+  log = () => {},
+}) {
+  const tips = collectPushTips({ cwd, remote, stdinText, pins, log })
+  if (tips.length === 0) return []
+  if (tips.length > 1) {
+    throw new Error('local pre-push gate verifies one checked-out commit per push; push distinct tips separately')
+  }
+  const tip = tips[0]
+  const head = git(cwd, ['rev-parse', '--verify', 'HEAD^{commit}'])
+  if (head !== tip) {
+    throw new Error(`pushed tip ${tip} is not checked out at HEAD (${head}); check out the pushed commit before pushing or set DSH_CLOUD_PRECHECK_RUN`)
+  }
+  if (git(cwd, ['status', '--porcelain', '--untracked-files=no']) !== '') {
+    throw new Error('working tree has uncommitted changes to tracked files; commit or stash before pushing so local typecheck covers the pushed tip')
+  }
+  log(`running local typecheck for ${tip}`)
+  runCheck(cwd)
+  return [{ tip }]
+}
+
+/**
+ * Admit or reject one push.
+ * @param {object} options - Verification inputs.
+ * @param {string} options.cwd - Repository the push runs in.
+ * @param {{ name?: string, url?: string }} options.remote - Hook remote name and URL.
+ * @param {string} options.stdinText - git pre-push stdin.
+ * @param {number} options.runId - Workflow run named by the developer; only locates the run.
+ * @param {(args: string[]) => string} options.gh - Authenticated GitHub CLI runner.
+ * @param {typeof PINS} [options.pins] - Approved gate definition.
+ * @param {(message: string) => void} [options.log] - Progress sink.
+ * @returns {{ tip: string; receipt: Record<string, unknown> }[]} Verified tips.
+ * @throws If any pushed claim cannot be verified; callers must treat a throw as a rejected push.
+ */
+export function verifyPush({ cwd, remote, stdinText, runId, gh, pins = PINS, log = () => {} }) {
+  const tips = collectPushTips({ cwd, remote, stdinText, pins, log })
+  if (tips.length > 1) throw new Error('a receipt covers one commit; push one distinct tip per push (multiple refs at the same tip may share it)')
   const verified = []
   for (const tip of tips) {
     log(`verifying cloud precheck for ${tip}`)
@@ -290,24 +339,36 @@ function defaultGh() {
 
 function main() {
   const [name, url, ...extra] = process.argv.slice(2)
-  if (extra.length > 0) throw new Error('cloud precheck gate: unexpected extra hook arguments')
+  if (extra.length > 0) throw new Error('unexpected extra hook arguments')
   const run = process.env.DSH_CLOUD_PRECHECK_RUN
-  if (run === undefined || !/^[1-9][0-9]*$/u.test(run)) {
-    throw new Error('set DSH_CLOUD_PRECHECK_RUN to the cloud precheck run id before pushing; the id only locates the run')
+  const stdinText = readFileSync(0, 'utf8')
+  if (run !== undefined && run !== '') {
+    if (!/^[1-9][0-9]*$/u.test(run)) {
+      throw new Error('DSH_CLOUD_PRECHECK_RUN must be a positive integer run id')
+    }
+    if (process.env.GH_CONFIG_DIR === undefined) {
+      throw new Error('set GH_CONFIG_DIR so the gate can read the run through authenticated GitHub CLI calls')
+    }
+    const log = message => { process.stderr.write(`cloud precheck gate: ${message}\n`) }
+    const verified = verifyPush({
+      cwd: process.cwd(),
+      remote: { name, url },
+      stdinText,
+      runId: Number(run),
+      gh: defaultGh(),
+      log,
+    })
+    for (const { tip } of verified) log(`admitted ${tip} on a verified cloud precheck`)
+    return
   }
-  if (process.env.GH_CONFIG_DIR === undefined) {
-    throw new Error('set GH_CONFIG_DIR so the gate can read the run through authenticated GitHub CLI calls')
-  }
-  const log = message => { process.stderr.write(`cloud precheck gate: ${message}\n`) }
-  const verified = verifyPush({
+  const log = message => { process.stderr.write(`local pre-push gate: ${message}\n`) }
+  const verified = verifyLocalPush({
     cwd: process.cwd(),
     remote: { name, url },
-    stdinText: readFileSync(0, 'utf8'),
-    runId: Number(run),
-    gh: defaultGh(),
+    stdinText,
     log,
   })
-  for (const { tip } of verified) log(`admitted ${tip} on a verified cloud precheck`)
+  for (const { tip } of verified) log(`admitted ${tip} after local typecheck`)
 }
 
 /**
@@ -332,8 +393,14 @@ if (invokedDirectly()) {
   try {
     main()
   } catch (error) {
-    process.stderr.write(`cloud precheck gate: ${error instanceof Error ? error.message : String(error)}\n`)
-    process.stderr.write('cloud precheck gate: reject push; run the approved cloud precheck workflow for this exact commit, then retry\n')
+    const cloudMode = process.env.DSH_CLOUD_PRECHECK_RUN !== undefined && process.env.DSH_CLOUD_PRECHECK_RUN !== ''
+    const prefix = cloudMode ? 'cloud precheck gate' : 'local pre-push gate'
+    process.stderr.write(`${prefix}: ${error instanceof Error ? error.message : String(error)}\n`)
+    process.stderr.write(
+      cloudMode
+        ? 'cloud precheck gate: reject push; run the approved cloud precheck workflow for this exact commit, then retry\n'
+        : 'local pre-push gate: reject push; fix the failure above and retry (or set DSH_CLOUD_PRECHECK_RUN for a cloud receipt)\n',
+    )
     process.exitCode = 1
   }
 }

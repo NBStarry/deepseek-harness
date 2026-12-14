@@ -215,3 +215,26 @@ test('real git push to a local URL is rejected by the gate', { skip }, () => {
     assert.throws(() => git(f.remote, 'rev-parse', '--verify', 'refs/heads/feature'))
   } finally { rmSync(f.root, { recursive: true, force: true }) }
 })
+
+test('real lefthook defaults to local typecheck without DSH_CLOUD_PRECHECK_RUN or gh calls', { skip }, () => {
+  const f = fixture()
+  try {
+    mkdirSync(join(f.repo, 'node_modules', 'tsx', 'dist'), { recursive: true })
+    mkdirSync(join(f.repo, 'scripts'), { recursive: true })
+    const marker = join(f.root, 'local-check.log')
+    writeFileSync(join(f.repo, 'node_modules', 'tsx', 'dist', 'cli.mjs'),
+      `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' '))\n`)
+    writeFileSync(join(f.repo, 'scripts', 'build.ts'), '// stub\n')
+    git(f.repo, 'add', 'scripts/build.ts')
+    git(f.repo, 'commit', '-q', '-m', 'add stub build script')
+    const tip = git(f.repo, 'rev-parse', 'HEAD')
+    execFileSync(lefthook, ['run', 'pre-push', 'origin', approvedUrl], {
+      cwd: f.repo,
+      encoding: 'utf8',
+      input: `refs/heads/main ${tip} refs/heads/main ${'0'.repeat(40)}\n`,
+      env: { ...process.env, PATH: `${f.bin}:${process.env.PATH}`, DSH_CLOUD_PRECHECK_RUN: '' },
+    })
+    const invoked = execFileSync('cat', [marker], { encoding: 'utf8' })
+    assert.match(invoked, /build\.ts --scope typecheck$/u)
+  } finally { rmSync(f.root, { recursive: true, force: true }) }
+})
