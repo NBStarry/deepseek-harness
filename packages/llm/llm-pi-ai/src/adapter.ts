@@ -58,7 +58,12 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
-import { localCodexRequest, streamSelectedCodex } from './codex-dispatch.ts'
+import {
+  codexRequestForAccount,
+  CodexTurnStateStore,
+  streamSelectedCodex,
+  withSingleAccountCodexHeaders,
+} from './codex-dispatch.ts'
 import type { CodexAccountDispatch } from './codex-dispatch.ts'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
 import { requestImageTarget, toPiContext } from './context.ts'
@@ -278,6 +283,7 @@ function requestHeaders(
  */
 export class PiAiAdapter extends LlmAdapter {
   private snapshot: PiAiSnapshot | undefined
+  private readonly codexTurnStates = new CodexTurnStateStore()
 
   constructor(private readonly config: PiAiAdapterOptions) {
     super()
@@ -428,7 +434,7 @@ export class PiAiAdapter extends LlmAdapter {
     }
     const request = needsPlaceholder
       ? { ...options, tools: [ANTHROPIC_TOOL_UPDATE_PLACEHOLDER, ...tools] }
-      : accounts === undefined ? options : localCodexRequest(options)
+      : options
     const reasoning = resolveReasoningLevel(
       model,
       options.reasoningEffort ?? profile.reasoning,
@@ -454,29 +460,56 @@ export class PiAiAdapter extends LlmAdapter {
       const onReplayDegrade = (reason: string): void => {
         this.config.onReplayDegrade?.({ provider: options.provider, model: options.model, reason })
       }
-      const context = attachments === undefined
-        ? toPiContext(request, undefined, onReplayDegrade, updates.systemPromptUpdate === 'in-history')
-        : await toPiContext({ ...request, signal: watchdog.signal }, {
-          attachments,
-          resolveImageAccess: ref => this.config.resolveImageAccess?.(attachments, ref),
-          maxRequestImageBytes: profile.maxRequestImageBytes,
-          requestImagePolicy: {
-            maxPixels: profile.requestImagePixelBudget,
-            maxBytes: profile.requestImageMaxBytes,
-          },
-        }, onReplayDegrade, updates.systemPromptUpdate === 'in-history')
+      const buildContext = (accountKey?: string) => {
+        const filtered = accounts === undefined
+          ? request
+          : codexRequestForAccount(request, accountKey)
+        return attachments === undefined
+          ? toPiContext(filtered, undefined, onReplayDegrade, updates.systemPromptUpdate === 'in-history')
+          : toPiContext({ ...filtered, signal: watchdog.signal }, {
+            attachments,
+            resolveImageAccess: ref => this.config.resolveImageAccess?.(attachments, ref),
+            maxRequestImageBytes: profile.maxRequestImageBytes,
+            requestImagePolicy: {
+              maxPixels: profile.requestImagePixelBudget,
+              maxBytes: profile.requestImageMaxBytes,
+            },
+          }, onReplayDegrade, updates.systemPromptUpdate === 'in-history')
+      }
+      const rawSessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
       const streamOptions: SimpleStreamOptions = {
         ...profileOptions(profile, reasoning, apiKey),
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
-        ...accounts !== undefined || options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+        ...accounts !== undefined || rawSessionId === undefined ? {} : { sessionId: rawSessionId },
         signal: watchdog.signal,
         headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
       }
-      const stream = (opts: SimpleStreamOptions) => snapshot.models.streamSimple(model, context, opts)
-      const events = accounts === undefined ? stream(streamOptions)
-        : streamSelectedCodex(accounts, streamOptions, stream, this.config.codexFetch)
-      const iterator = toStreamChunks(events, model.contextWindow, options.signal, model.id)[Symbol.asyncIterator]()
+      let dispatchedAccountKey: string | undefined
+      const events = accounts === undefined
+        ? snapshot.models.streamSimple(
+          model,
+          await buildContext(),
+          model.api === 'openai-codex-responses'
+            ? withSingleAccountCodexHeaders(streamOptions, rawSessionId, this.codexTurnStates)
+            : streamOptions,
+        )
+        : streamSelectedCodex(
+          accounts,
+          streamOptions,
+          rawSessionId,
+          async (accountKey, attemptOptions) => snapshot.models.streamSimple(model, await buildContext(accountKey), attemptOptions),
+          this.config.codexFetch,
+          this.codexTurnStates,
+          (accountKey) => { dispatchedAccountKey = accountKey },
+        )
+      const iterator = toStreamChunks(
+        events,
+        model.contextWindow,
+        options.signal,
+        model.id,
+        () => dispatchedAccountKey,
+      )[Symbol.asyncIterator]()
       let exhausted = false
       try {
         while (true) {

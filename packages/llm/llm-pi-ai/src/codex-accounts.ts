@@ -9,6 +9,8 @@ import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 import { recordKeyFor } from './auth.ts'
 import { catalogProvider } from './catalog.ts'
+import { codexAccountKey } from './codex-dispatch.ts'
+import type { CodexAccountDispatch } from './codex-dispatch.ts'
 
 const PROVIDER = 'openai-codex'
 
@@ -130,7 +132,7 @@ class Owner {
     })
   }
 
-  async resolveSelected(): Promise<{ apiKey: string; isCurrent: () => boolean }> {
+  async resolveSelected(): Promise<{ apiKey: string; accountKey: string; isCurrent: () => boolean }> {
     const domain = await this.domain()
     for (;;) {
       this.check()
@@ -158,7 +160,8 @@ class Owner {
         const { apiKey } = await oauth().toAuth(data.grant)
         if (!apiKey) denied('ACCOUNT_UNAVAILABLE')
         const expires = data.grant.expires
-        return { apiKey, isCurrent: () => isCurrent() && Date.now() < expires }
+        const resolvedAccountKey = codexAccountKey(data.grant.accountId)
+        return { apiKey, accountKey: resolvedAccountKey, isCurrent: () => isCurrent() && Date.now() < expires }
       } catch (_error) {
         // The issuer may echo token material; expose neither its error nor its cause.
         this.check()
@@ -342,7 +345,7 @@ declare module '@deepseek-ai/cordis' {
  * @param settingsNs - Adapter entry id, scoped to the profile's composition URL.
  * @returns Private request-time credential resolution.
  */
-export function registerCodexAccounts(ctx: Context, settingsNs: string) {
+export function registerCodexAccounts(ctx: Context, settingsNs: string): CodexAccountDispatch {
   const scope = createHash('sha256').update(JSON.stringify([launchEnvironmentOf(ctx).get('DSH_PROFILE_DIR')?.value ?? ctx.baseUrl, settingsNs])).digest('hex').slice(0, 24)
   const owner = new Owner(ctx, scope)
   ctx.provide('llmPiAiAccounts', {

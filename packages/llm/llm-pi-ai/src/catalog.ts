@@ -210,6 +210,55 @@ export function catalogProviderIds(): readonly string[] {
 }
 
 /**
+ * Native Codex catalog entries absent from `@earendil-works/pi-ai@1.3.0`.
+ * Merged into {@link catalogModels} only for ids upstream does not yet ship,
+ * so a future pi-ai catalog upgrade automatically takes precedence.
+ */
+const CODEX_CATALOG_OVERLAY: readonly Model<'openai-codex-responses'>[] = ([
+  ['gpt-6.1-terra', 'GPT-6.1 Terra', 272_000],
+  ['gpt-6.2-sol', 'GPT-6.2 Sol', 500_000],
+  ['gpt-6.2-astra', 'GPT-6.2 Astra', 272_000],
+  ['gpt-6.3-astra', 'GPT-6.3 Astra', 272_000],
+] as const).map(([id, name, contextWindow]): Model<'openai-codex-responses'> => ({
+  id,
+  name,
+  api: 'openai-codex-responses',
+  provider: 'openai-codex',
+  baseUrl: 'https://chatgpt.com/backend-api',
+  type: 'chat',
+  reasoning: true,
+  input: ['text', 'image'],
+  cost: NO_COST,
+  contextWindow,
+  maxTokens: 128_000,
+  thinkingLevelMap: {
+    off: null,
+    minimal: 'low',
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: 'xhigh',
+    max: 'max',
+  },
+  compat: {
+    supportsOpenAIGrammarTools: true,
+    supportsAdditionalTools: true,
+    supportsToolSearch: true,
+    supportsMidConvoSystemMessages: true,
+  },
+  inputLimits: {
+    images: {
+      resize: {
+        maxWidth: 2000,
+        maxHeight: 2000,
+        maxBytes: 4_718_592,
+        jpegQuality: 80,
+      },
+    },
+  },
+}))
+
+/**
  * The installed catalog models for one route, indexed by model id.
  * @param provider - provider route key.
  * @returns catalog models by id; empty for a route {@link catalogProvider} does not return.
@@ -217,7 +266,13 @@ export function catalogProviderIds(): readonly string[] {
 export function catalogModels(provider: string): Map<string, Model<Api>> {
   if (!catalogProviders().has(provider)) return new Map()
   const models = getBuiltinModels(provider as BuiltinProvider) as Model<Api>[]
-  return new Map(models.map(model => [model.id, model]))
+  const catalog = new Map(models.map(model => [model.id, model]))
+  if (provider === 'openai-codex') {
+    for (const model of CODEX_CATALOG_OVERLAY) {
+      if (!catalog.has(model.id)) catalog.set(model.id, model)
+    }
+  }
+  return catalog
 }
 
 /**

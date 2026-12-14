@@ -31,6 +31,8 @@ export interface PiAiReplayResponse {
   responseId?: string
   /** Provider-native effort for historical replay; absence is preserved. */
   providerThinkingLevel?: string
+  /** Opaque non-reversible account hash for account-scoped replay matching. */
+  accountKey?: string
   stopReason: AssistantMessage['stopReason']
 }
 
@@ -72,9 +74,14 @@ function emptyPiUsage(): PiUsage {
  * removes one.
  * @param message - completed native pi-ai assistant response.
  * @param requestedModel - request identity stored in the assistant source; defaults to the native model.
+ * @param accountKey - opaque non-reversible account hash for account-scoped replay matching.
  * @returns the versioned lossless-JSON replay projection.
  */
-export function toPiReplayState(message: AssistantMessage, requestedModel = message.model): ReplayEnvelope {
+export function toPiReplayState(
+  message: AssistantMessage,
+  requestedModel = message.model,
+  accountKey?: string,
+): ReplayEnvelope {
   const response: PiAiReplayResponse = {
     kind: 'pi-ai',
     version: 2,
@@ -84,6 +91,7 @@ export function toPiReplayState(message: AssistantMessage, requestedModel = mess
     ...message.responseModel === undefined ? {} : { responseModel: message.responseModel },
     ...message.responseId === undefined ? {} : { responseId: message.responseId },
     ...message.providerThinkingLevel === undefined ? {} : { providerThinkingLevel: message.providerThinkingLevel },
+    ...accountKey !== undefined && accountKey.length > 0 ? { accountKey } : {},
     stopReason: message.stopReason,
   }
   return {
@@ -131,6 +139,9 @@ function readReplayState(value: unknown): PiAiReplayState {
   if (response['responseModel'] !== undefined && typeof response['responseModel'] !== 'string') return invalidReplay('responseModel must be a string')
   if (response['responseId'] !== undefined && typeof response['responseId'] !== 'string') return invalidReplay('responseId must be a string')
   if (response['providerThinkingLevel'] !== undefined && typeof response['providerThinkingLevel'] !== 'string') return invalidReplay('providerThinkingLevel must be a string')
+  if (response['accountKey'] !== undefined && (typeof response['accountKey'] !== 'string' || response['accountKey'].length === 0)) {
+    return invalidReplay('accountKey must be a non-empty string')
+  }
   const blocks = envelope['blocks']
   if (!Array.isArray(blocks)) return invalidReplay('blocks must be an array')
   for (const [index, value] of blocks.entries()) {

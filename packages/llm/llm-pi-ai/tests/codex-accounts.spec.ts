@@ -56,7 +56,7 @@ async function boot(codexAccounts = true, profileDir = home) {
     { id: 'domain', name: 'cordis:domain', config: { backend: 'json' } },
     { id: 'credentials', name: 'cordis:credentials', config: { path: join(home, 'credentials.yaml'), watch: false } },
     { id: 'authorization', name: 'cordis:authorization' },
-    { id: 'llm-pi-ai', name: 'cordis:pi', config: { codexAccounts, providers: { [provider]: {} } } },
+    { id: 'llm-pi-ai', name: 'cordis:pi', config: { codexAccounts, providers: { [provider]: { transport: 'sse' } } } },
   ]))
   await profileComposition(ctx, home, config)
   return ctx.get('llmPiAiAccounts')
@@ -103,6 +103,9 @@ function offlineIssuer() {
     }
   }
   vi.stubGlobal('fetch', fetch)
+  vi.stubGlobal('WebSocket', function UnexpectedOfflineWebSocket() {
+    throw new Error('Unexpected offline WebSocket')
+  })
   return { state, refresh }
 }
 
